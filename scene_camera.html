@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="SceneCam">
+<meta name="theme-color" content="#000000">
+<title>SceneCam — シーン自動判定カメラ</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; background: #000; color: #fff; font-family: -apple-system, "Hiragino Sans", sans-serif; overflow: hidden; }
+  #app { position: fixed; inset: 0; display: flex; flex-direction: column; }
+
+  #viewport { position: relative; flex: 1; overflow: hidden; background: #000; }
+  #video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: filter .6s; }
+
+  /* シーンバッジ */
+  #sceneBadge {
+    position: absolute; top: calc(env(safe-area-inset-top) + 12px); left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,.55); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255,255,255,.18); border-radius: 999px;
+    padding: 8px 18px; font-size: 15px; font-weight: 600; white-space: nowrap;
+    display: flex; align-items: center; gap: 8px; transition: opacity .3s;
+  }
+  #sceneBadge .dot { width: 8px; height: 8px; border-radius: 50%; background: #34c759; animation: pulse 1.6s infinite; }
+  #sceneBadge.locked .dot { background: #ff9f0a; animation: none; }
+  @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
+
+  /* 設定パネル */
+  #advice {
+    position: absolute; left: 12px; right: 12px; bottom: 12px;
+    background: rgba(0,0,0,.55); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255,255,255,.15); border-radius: 16px; padding: 12px 14px;
+    font-size: 13px; line-height: 1.55; transition: opacity .3s;
+  }
+  #advice .title { font-weight: 700; font-size: 13px; margin-bottom: 4px; color: #ffd60a; }
+  #advice .applied { color: #8fe388; }
+  #advice .tip { color: #d8d8dc; }
+
+  /* シーン選択チップ */
+  #chips {
+    position: absolute; left: 0; right: 0; bottom: 118px;
+    display: flex; gap: 8px; overflow-x: auto; padding: 6px 12px;
+    scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  }
+  #chips::-webkit-scrollbar { display: none; }
+  .chip {
+    flex: 0 0 auto; background: rgba(0,0,0,.5); border: 1px solid rgba(255,255,255,.25);
+    color: #fff; border-radius: 999px; padding: 7px 14px; font-size: 13px; font-weight: 600;
+  }
+  .chip.active { background: #fff; color: #000; border-color: #fff; }
+
+  /* 下部コントロール */
+  #controls {
+    display: flex; align-items: center; justify-content: space-around;
+    padding: 14px 24px calc(env(safe-area-inset-bottom) + 18px);
+    background: #000;
+  }
+  .ctrlBtn {
+    width: 52px; height: 52px; border-radius: 50%; border: 1px solid rgba(255,255,255,.3);
+    background: rgba(255,255,255,.12); color: #fff; font-size: 22px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .ctrlBtn.on { background: #ffd60a; color: #000; }
+  #shutter {
+    width: 76px; height: 76px; border-radius: 50%; background: #fff;
+    border: 5px solid rgba(255,255,255,.35); background-clip: padding-box;
+    transition: transform .1s;
+  }
+  #shutter:active { transform: scale(.9); }
+
+  /* 撮影レビュー */
+  #review {
+    position: fixed; inset: 0; background: #000; z-index: 50; display: none;
+    flex-direction: column;
+  }
+  #review.show { display: flex; }
+  #reviewImg { flex: 1; object-fit: contain; width: 100%; min-height: 0; }
+  #reviewBar {
+    display: flex; gap: 12px; padding: 16px 20px calc(env(safe-area-inset-bottom) + 20px);
+  }
+  #reviewBar button {
+    flex: 1; padding: 15px; border-radius: 14px; border: none; font-size: 16px; font-weight: 700;
+  }
+  #saveBtn { background: #0a84ff; color: #fff; }
+  #retakeBtn { background: rgba(255,255,255,.15); color: #fff; }
+
+  /* エラー画面 */
+  #gate {
+    position: fixed; inset: 0; z-index: 100; background: #000;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 32px; gap: 16px;
+  }
+  #gate h1 { font-size: 22px; }
+  #gate p { color: #aaa; font-size: 14px; line-height: 1.7; }
+  #gate button { background: #0a84ff; color: #fff; border: none; border-radius: 14px; padding: 15px 40px; font-size: 17px; font-weight: 700; }
+  .hidden { display: none !important; }
+
+  #flashOverlay { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; }
+  #flashOverlay.flash { animation: shutterFlash .25s; }
+  @keyframes shutterFlash { 0% { opacity: .9 } 100% { opacity: 0 } }
+</style>
+</head>
+<body>
+
+<div id="gate">
+  <div style="font-size:52px">📷</div>
+  <h1>SceneCam</h1>
+  <p>映像を解析してシーンを自動判定し、<br>最適な補正と撮影アドバイスを表示するカメラです。<br>解析はすべて端末内で行われ、映像が外部に送信されることはありません。</p>
+  <button id="startBtn">カメラを起動</button>
+  <p id="gateErr" style="color:#ff6b6b"></p>
+</div>
+
+<div id="app" class="hidden">
+  <div id="viewport">
+    <video id="video" autoplay playsinline muted></video>
+    <div id="flashOverlay"></div>
+    <div id="sceneBadge"><span class="dot"></span><span id="sceneName">解析中…</span></div>
+    <div id="chips"></div>
+    <div id="advice">
+      <div class="title" id="advTitle"></div>
+      <div class="applied" id="advApplied"></div>
+      <div class="tip" id="advTip"></div>
+    </div>
+  </div>
+  <div id="controls">
+    <button class="ctrlBtn" id="torchBtn" title="ライト">☀︎</button>
+    <button id="shutter" aria-label="撮影"></button>
+    <button class="ctrlBtn" id="flipBtn" title="カメラ切替">⟲</button>
+  </div>
+</div>
+
+<div id="review">
+  <img id="reviewImg" alt="撮影した写真">
+  <div id="reviewBar">
+    <button id="retakeBtn">撮り直す</button>
+    <button id="saveBtn">保存 / 共有</button>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+/* ================= シーン定義 =================
+   filter: プレビュー(CSS)と撮影時(canvas)に適用する補正
+   applied: アプリが自動適用した内容の表示
+   tip: 純正カメラで撮る場合のアドバイス
+*/
+const SCENES = {
+  auto:     { label: "自動" },
+  night:    { label: "夜景・暗所", icon: "🌙",
+              filter: "brightness(1.35) contrast(1.08) saturate(1.1)",
+              applied: "明るさ +35% / コントラスト強調 / ノイズを考慮し彩度補正",
+              tip: "端末を固定してブレを防止。純正カメラならナイトモード(3秒)推奨" },
+  backlight:{ label: "逆光", icon: "🌤",
+              filter: "brightness(1.22) contrast(0.92) saturate(1.05)",
+              applied: "シャドウ持ち上げ / コントラスト緩和で顔の黒つぶれを軽減",
+              tip: "被写体をタップして露出を合わせる。HDRオン推奨" },
+  landscape:{ label: "風景・屋外", icon: "🏞",
+              filter: "contrast(1.1) saturate(1.22)",
+              applied: "彩度 +22% / コントラスト +10% で空と緑を鮮やかに",
+              tip: "地平線を水平に。広角(0.5x)も試す価値あり" },
+  food:     { label: "料理・接写", icon: "🍜",
+              filter: "brightness(1.08) saturate(1.28) contrast(1.05) sepia(0.06)",
+              applied: "彩度 +28% / わずかに暖色寄せでシズル感を強調",
+              tip: "真上か45度から。影が入らないよう体の向きに注意" },
+  portrait: { label: "人物", icon: "🧑",
+              filter: "brightness(1.06) contrast(0.97) saturate(1.02)",
+              applied: "肌のコントラストをソフトに / 自然な彩度に調整",
+              tip: "逆光気味の柔らかい光が◎。純正のポートレートモードも有効" },
+  motion:   { label: "動く被写体", icon: "🏃",
+              filter: "contrast(1.12) saturate(1.1)",
+              applied: "輪郭が締まるようコントラスト強調",
+              tip: "連写(シャッター長押し)でベストの瞬間を確保" },
+  indoor:   { label: "室内", icon: "💡",
+              filter: "brightness(1.12) saturate(1.06) hue-rotate(-4deg)",
+              applied: "明るさ +12% / 電球色のかぶりを軽減",
+              tip: "窓からの自然光を顔に当てると発色が良くなる" },
+  standard: { label: "標準", icon: "✨",
+              filter: "none",
+              applied: "補正なし(良好な条件です)",
+              tip: "このまま撮影してOK" },
+};
+
+/* ================= 状態 ================= */
+let stream = null, track = null;
+let facing = "environment";
+let currentScene = "standard";
+let lockedScene = null;          // null = 自動判定
+let torchOn = false;
+let prevFrame = null;
+let stableScene = "standard", stableCount = 0;
+
+const video = document.getElementById("video");
+const sceneName = document.getElementById("sceneName");
+const sceneBadge = document.getElementById("sceneBadge");
+const advTitle = document.getElementById("advTitle");
+const advApplied = document.getElementById("advApplied");
+const advTip = document.getElementById("advTip");
+
+const anaCanvas = document.createElement("canvas");
+const anaCtx = anaCanvas.getContext("2d", { willReadFrequently: true });
+const AW = 64, AH = 48;
+anaCanvas.width = AW; anaCanvas.height = AH;
+
+/* ================= カメラ起動 ================= */
+async function startCamera() {
+  stopCamera();
+  const constraints = {
+    video: {
+      facingMode: facing,
+      width: { ideal: 1920 }, height: { ideal: 1080 },
+    },
+    audio: false,
+  };
+  stream = await navigator.mediaDevices.getUserMedia(constraints);
+  track = stream.getVideoTracks()[0];
+  video.srcObject = stream;
+  await video.play();
+  updateTorchBtn();
+}
+
+function stopCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; track = null;
+}
+
+function updateTorchBtn() {
+  const caps = track && track.getCapabilities ? track.getCapabilities() : {};
+  document.getElementById("torchBtn").style.opacity = caps.torch ? 1 : 0.3;
+}
+
+/* ハードウェア側で調整できるものは試みる(対応端末のみ) */
+async function tryHardwareAdjust(scene) {
+  if (!track || !track.getCapabilities) return;
+  const caps = track.getCapabilities();
+  const adv = {};
+  if (caps.exposureCompensation) {
+    const { min, max } = caps.exposureCompensation;
+    let ev = 0;
+    if (scene === "night") ev = Math.min(max, 1);
+    else if (scene === "backlight") ev = Math.min(max, 0.7);
+    else if (scene === "landscape") ev = Math.max(min, -0.3);
+    adv.exposureCompensation = ev;
+  }
+  if (caps.whiteBalanceMode && caps.whiteBalanceMode.includes("continuous")) {
+    adv.whiteBalanceMode = "continuous";
+  }
+  if (Object.keys(adv).length) {
+    try { await track.applyConstraints({ advanced: [adv] }); } catch (e) { /* 未対応なら無視 */ }
+  }
+}
+
+/* ================= シーン解析 =================
+   64x48に縮小したフレームから特徴量を計算するヒューリスティック判定 */
+function analyzeFrame() {
+  if (!video.videoWidth) return;
+  anaCtx.drawImage(video, 0, 0, AW, AH);
+  const data = anaCtx.getImageData(0, 0, AW, AH).data;
+
+  let lumSum = 0, rSum = 0, gSum = 0, bSum = 0, satSum = 0;
+  let centerLum = 0, edgeLum = 0, centerN = 0, edgeN = 0;
+  let topBlue = 0, topN = 0, skinN = 0, warmN = 0;
+  let diffSum = 0;
+
+  for (let y = 0; y < AH; y++) {
+    for (let x = 0; x < AW; x++) {
+      const i = (y * AW + x) * 4;
+      const r = data[i], g = data[i+1], b = data[i+2];
+      const lum = 0.299*r + 0.587*g + 0.114*b;
+      lumSum += lum; rSum += r; gSum += g; bSum += b;
+      const mx = Math.max(r,g,b), mn = Math.min(r,g,b);
+      satSum += mx === 0 ? 0 : (mx - mn) / mx;
+
+      const isCenter = x > AW*0.3 && x < AW*0.7 && y > AH*0.3 && y < AH*0.75;
+      if (isCenter) { centerLum += lum; centerN++; } else { edgeLum += lum; edgeN++; }
+
+      if (y < AH*0.3) { topN++; if (b > r + 15 && b > 110) topBlue++; }
+      if (r > 90 && r > b && r > g && Math.abs(r - g) < 90 && g > b*0.8) skinN++;
+      if (r > g && g > b && r - b > 35) warmN++;
+
+      if (prevFrame) diffSum += Math.abs(lum - prevFrame[y*AW + x]);
+    }
+  }
+  // 現フレーム輝度を保存(動き検出用)
+  const cur = new Float32Array(AW*AH);
+  for (let p = 0; p < AW*AH; p++) {
+    const i = p*4;
+    cur[p] = 0.299*data[i] + 0.587*data[i+1] + 0.114*data[i+2];
+  }
+  const motion = prevFrame ? diffSum / (AW*AH) : 0;
+  prevFrame = cur;
+
+  const N = AW*AH;
+  const avgLum = lumSum / N;
+  const avgSat = satSum / N;
+  const cLum = centerLum / Math.max(centerN,1);
+  const eLum = edgeLum / Math.max(edgeN,1);
+  const skyRatio = topBlue / Math.max(topN,1);
+  const skinRatio = skinN / N;
+  const warmRatio = warmN / N;
+
+  /* --- 判定ロジック(優先度順) --- */
+  let scene = "standard";
+  if (avgLum < 55)                                   scene = "night";
+  else if (eLum > cLum * 1.7 && eLum > 130)          scene = "backlight";
+  else if (motion > 26)                              scene = "motion";
+  else if (skyRatio > 0.45 && avgLum > 120)          scene = "landscape";
+  else if (skinRatio > 0.28 && avgLum > 70)          scene = "portrait";
+  else if (warmRatio > 0.38 && avgSat > 0.3 && avgLum > 80) scene = "food";
+  else if (avgLum < 105)                             scene = "indoor";
+
+  /* チラつき防止: 同じ判定が3回続いたら確定 */
+  if (scene === stableScene) stableCount++;
+  else { stableScene = scene; stableCount = 0; }
+  if (stableCount >= 2 && scene !== currentScene && !lockedScene) {
+    applyScene(scene);
+  }
+}
+
+/* ================= シーン適用 ================= */
+function applyScene(key) {
+  currentScene = key;
+  const s = SCENES[key];
+  video.style.filter = s.filter;
+  sceneName.textContent = (s.icon || "") + " " + s.label + (lockedScene ? "(固定)" : "");
+  sceneBadge.classList.toggle("locked", !!lockedScene);
+  advTitle.textContent = "📋 " + s.label + " モード";
+  advApplied.textContent = "✓ " + s.applied;
+  advTip.textContent = "💡 " + s.tip;
+  tryHardwareAdjust(key);
+}
+
+/* ================= チップ(手動選択) ================= */
+const chipsEl = document.getElementById("chips");
+Object.keys(SCENES).forEach(key => {
+  const c = document.createElement("button");
+  c.className = "chip" + (key === "auto" ? " active" : "");
+  c.textContent = key === "auto" ? "🤖 自動" : (SCENES[key].icon || "") + " " + SCENES[key].label;
+  c.onclick = () => {
+    document.querySelectorAll(".chip").forEach(x => x.classList.remove("active"));
+    c.classList.add("active");
+    if (key === "auto") { lockedScene = null; sceneBadge.classList.remove("locked"); }
+    else { lockedScene = key; applyScene(key); }
+  };
+  chipsEl.appendChild(c);
+});
+
+/* ================= 撮影 ================= */
+const review = document.getElementById("review");
+const reviewImg = document.getElementById("reviewImg");
+let lastBlob = null;
+
+document.getElementById("shutter").onclick = () => {
+  if (!video.videoWidth) return;
+  document.getElementById("flashOverlay").classList.remove("flash");
+  void document.getElementById("flashOverlay").offsetWidth;
+  document.getElementById("flashOverlay").classList.add("flash");
+
+  const c = document.createElement("canvas");
+  c.width = video.videoWidth; c.height = video.videoHeight;
+  const ctx = c.getContext("2d");
+  const f = SCENES[currentScene].filter;
+  if (f && f !== "none") ctx.filter = f;   // 撮影画像にも同じ補正を焼き込む
+  ctx.drawImage(video, 0, 0);
+  c.toBlob(blob => {
+    lastBlob = blob;
+    reviewImg.src = URL.createObjectURL(blob);
+    review.classList.add("show");
+  }, "image/jpeg", 0.92);
+};
+
+document.getElementById("retakeBtn").onclick = () => {
+  review.classList.remove("show");
+  URL.revokeObjectURL(reviewImg.src);
+};
+
+document.getElementById("saveBtn").onclick = async () => {
+  if (!lastBlob) return;
+  const file = new File([lastBlob], "scenecam_" + Date.now() + ".jpg", { type: "image/jpeg" });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; } catch (e) { /* キャンセル等 */ }
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(lastBlob);
+  a.download = file.name;
+  a.click();
+};
+
+/* ================= トーチ / カメラ切替 ================= */
+document.getElementById("torchBtn").onclick = async () => {
+  if (!track) return;
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  if (!caps.torch) { alert("この端末・ブラウザではライト制御に対応していません"); return; }
+  torchOn = !torchOn;
+  try {
+    await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+    document.getElementById("torchBtn").classList.toggle("on", torchOn);
+  } catch (e) { torchOn = !torchOn; }
+};
+
+document.getElementById("flipBtn").onclick = async () => {
+  facing = facing === "environment" ? "user" : "environment";
+  prevFrame = null;
+  try { await startCamera(); } catch (e) { alert("カメラの切替に失敗しました"); }
+};
+
+/* ================= 起動 ================= */
+document.getElementById("startBtn").onclick = async () => {
+  const err = document.getElementById("gateErr");
+  err.textContent = "";
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    err.textContent = location.protocol === "https:" ?
+      "このブラウザはカメラAPIに対応していません。" :
+      "カメラを使うには HTTPS でアクセスする必要があります。ホスティング(GitHub Pages等)経由で開いてください。";
+    return;
+  }
+  try {
+    await startCamera();
+    document.getElementById("gate").classList.add("hidden");
+    document.getElementById("app").classList.remove("hidden");
+    applyScene("standard");
+    setInterval(analyzeFrame, 450);
+  } catch (e) {
+    err.textContent = "カメラへのアクセスが拒否されたか、利用できません。設定でカメラの許可を確認してください。(" + e.name + ")";
+  }
+};
+
+/* バックグラウンド時はカメラ停止(省電力) */
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopCamera();
+  else if (!document.getElementById("app").classList.contains("hidden")) startCamera().catch(()=>{});
+});
+</script>
+</body>
+</html>
